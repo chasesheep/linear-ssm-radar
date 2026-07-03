@@ -21,7 +21,7 @@ if [ -z "${RESEARCH_RADAR_GITHUB_TOKEN:-}" ]; then
     exit 1
 fi
 
-# Safety check: no token in data/reports
+# Safety check: no token in data/reports (exclude scripts/ since check logic lives there)
 echo "Verifying no token leakage..."
 if grep -rq "github_pat" data/ reports/ 2>/dev/null; then
     echo "ERROR: Token found in output files, aborting push"

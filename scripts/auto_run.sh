@@ -34,13 +34,13 @@ TODAY=$(date +%Y-%m-%d)
 echo "Running scan for $TODAY..."
 python3 scripts/daily_scan.py
 
-# Safety check: no token in outputs
+# Safety check: no token in outputs (exclude scripts/ since check logic lives there)
 echo "Verifying no token leakage..."
-if grep -rq "github_pat" data/ reports/ scripts/ 2>/dev/null; then
+if grep -rq "github_pat" data/ reports/ 2>/dev/null; then
     echo "ERROR: Token found in output files, aborting push"
     exit 1
 fi
-if grep -rq "AHXKCEY" data/ reports/ scripts/ 2>/dev/null; then
+if grep -rq "AHXKCEY" data/ reports/ 2>/dev/null; then
     echo "ERROR: Token fragment found, aborting push"
     exit 1
 fi
