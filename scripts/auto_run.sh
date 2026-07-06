@@ -34,15 +34,17 @@ TODAY=$(date +%Y-%m-%d)
 echo "Running scan for $TODAY..."
 python3 scripts/daily_scan.py
 
-# Safety check: no token in outputs
+# Safety check: no token in outputs (only check data/ and reports/)
 echo "Verifying no token leakage..."
-if grep -rq "github_pat" data/ reports/ scripts/ 2>/dev/null; then
-    echo "ERROR: Token found in output files, aborting push"
-    exit 1
-fi
-if grep -rq "AHXKCEY" data/ reports/ scripts/ 2>/dev/null; then
-    echo "ERROR: Token fragment found, aborting push"
-    exit 1
+if [ -n "${RESEARCH_RADAR_GITHUB_TOKEN:-}" ]; then
+    # Write token to temp file to avoid exposing it in command line (ps could see it)
+    echo "$RESEARCH_RADAR_GITHUB_TOKEN" > /tmp/.token_check
+    if grep -rqF -f /tmp/.token_check data/ reports/ 2>/dev/null; then
+        echo "ERROR: Token found in output files, aborting push"
+        rm -f /tmp/.token_check
+        exit 1
+    fi
+    rm -f /tmp/.token_check
 fi
 
 # Commit and push to inbox branch

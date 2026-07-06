@@ -1,0 +1,7 @@
+# Research Radar - Sensitive files
+.env
+*.log
+__pycache__/
+*.pyc
+/tmp/radar_askpass.sh
+/tmp/.token_check
