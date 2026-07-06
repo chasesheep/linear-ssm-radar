@@ -5,16 +5,18 @@
 set -euo pipefail
 
 RADAR_DIR="/root/linear-ssm-radar"
-ENV_FILE="/root/.openclaw/workspace/.env"
+ENV_FILE="/root/linear-ssm-radar/.env"
 LOG_FILE="/tmp/radar-$(date +%Y%m%d).log"
 
 exec >> "$LOG_FILE" 2>&1
 
 echo "=== Radar Auto-Run: $(date '+%Y-%m-%d %H:%M:%S') ==="
 
-# Load PAT
+# Load PAT from .env (safer: source the file instead of xargs)
 if [ -f "$ENV_FILE" ]; then
-    export $(grep RESEARCH_RADAR_GITHUB_TOKEN "$ENV_FILE" | xargs)
+    set -a
+    source "$ENV_FILE"
+    set +a
 fi
 
 if [ -z "${RESEARCH_RADAR_GITHUB_TOKEN:-}" ]; then
