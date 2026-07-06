@@ -33,7 +33,19 @@ git reset --hard origin/main 2>/dev/null || true
 
 # Run scan
 TODAY=$(date +%Y-%m-%d)
+BRANCH="kimi-inbox/$TODAY"
 echo "Running scan for $TODAY..."
+
+if git show-ref --verify --quiet "refs/heads/$BRANCH"; then
+    # Branch exists locally (e.g., re-run): checkout and reset to branch HEAD
+    git checkout "$BRANCH"
+    git reset --hard "origin/$BRANCH" 2>/dev/null || true
+else
+    # Fresh run from main
+    git checkout main 2>/dev/null || git checkout -b main
+    git reset --hard origin/main 2>/dev/null || true
+fi
+
 python3 scripts/daily_scan.py
 
 # Safety check: no token in outputs (only check data/ and reports/)
@@ -50,7 +62,6 @@ if [ -n "${RESEARCH_RADAR_GITHUB_TOKEN:-}" ]; then
 fi
 
 # Commit and push to inbox branch
-BRANCH="kimi-inbox/$TODAY"
 git checkout -b "$BRANCH" 2>/dev/null || git checkout "$BRANCH"
 
 git add -A
