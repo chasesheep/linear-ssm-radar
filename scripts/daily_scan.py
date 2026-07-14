@@ -1,11 +1,83 @@
 #!/usr/bin/env python3
-"""Linear Attention / SSM / Hybrid Research Radar - Daily Scan"""
+"""Linear Attention / SSM / Hybrid Research Radar - Daily Scan
+v2.0: Wide recall + term normalization + 7-day window + persistent dedup
+"""
 import os, sys, json, re, urllib.request, urllib.parse, time, datetime
 from datetime import datetime, timezone, timedelta
 
 TOKEN = os.environ.get("RESEARCH_RADAR_GITHUB_TOKEN", "")
-TODAY = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+TODAY = os.environ.get("RADAR_DATE", datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d"))
 REPO_DIR = "/root/linear-ssm-radar"
+SEEN_IDS_FILE = f"{REPO_DIR}/data/source_state/seen_ids_7d.json"
+
+# Term normalization: map variant phrases to canonical forms used in scope_keywords
+TERM_ALIASES = {
+    # Linear attention family
+    "linearization": "linear attention",
+    "linearizing": "linear attention",
+    "linearized transformer": "linear attention",
+    "attention linearization": "linear attention",
+    "post-hoc linearization": "linear attention",
+    "post hoc linearization": "linear attention",
+    "softmax-free attention": "linear attention",
+    "attention replacement": "linear attention",
+    "attention substitute": "linear attention",
+    # State space / delta family
+    "delta-style": "state space model",
+    "delta style": "state space model",
+    "state update": "state space model",
+    "state transition": "state space model",
+    "recurrent update": "state space model",
+    # Cache family
+    "cache routing": "kv cache",
+    "fixed-budget cache": "kv cache",
+    "fixed budget cache": "kv cache",
+    "cache eviction": "kv cache",
+    "memory compression": "kv cache",
+    # Frozen backbone / post-hoc
+    "frozen backbone": "frozen backbone",
+    "frozen-backbone": "frozen backbone",
+    "without training": "frozen backbone",
+    "plug-in": "frozen backbone",
+}
+
+def normalize_text(text):
+    """Normalize text by replacing variant phrases with canonical forms."""
+    text = text.lower()
+    for alias, canonical in TERM_ALIASES.items():
+        text = text.replace(alias, canonical)
+    return text
+
+def load_seen_ids():
+    """Load seen IDs from persistent store, pruning entries older than 7 days."""
+    if not os.path.exists(SEEN_IDS_FILE):
+        return set()
+    try:
+        with open(SEEN_IDS_FILE) as f:
+            data = json.load(f)
+        cutoff = datetime.now(timezone.utc).timestamp() - 7 * 24 * 3600
+        return {k for k, v in data.items() if isinstance(v, (int, float)) and v > cutoff}
+    except Exception as e:
+        print(f"   Warning: could not load seen_ids: {e}")
+        return set()
+
+def save_seen_ids(seen_ids):
+    """Save seen IDs with timestamps, merging with existing and pruning old entries."""
+    existing = {}
+    if os.path.exists(SEEN_IDS_FILE):
+        try:
+            with open(SEEN_IDS_FILE) as f:
+                existing = json.load(f)
+        except Exception:
+            pass
+    cutoff = datetime.now(timezone.utc).timestamp() - 7 * 24 * 3600
+    existing = {k: v for k, v in existing.items() if isinstance(v, (int, float)) and v > cutoff}
+    now = datetime.now(timezone.utc).timestamp()
+    for sid in seen_ids:
+        existing[sid] = now
+    os.makedirs(os.path.dirname(SEEN_IDS_FILE), exist_ok=True)
+    with open(SEEN_IDS_FILE, "w") as f:
+        json.dump(existing, f)
 
 def gh_api(path):
     url = f"https://api.github.com{path}"
@@ -60,11 +132,56 @@ def parse_arxiv_feed(xml_text):
             })
     return entries
 
+def fetch_arxiv_wide(days=7, batch_size=200):
+    """Wide recall: fetch all papers from relevant categories within last N days.
+    
+    Uses category-wide query instead of keyword queries to avoid missing papers
+    that use variant terminology (e.g., 'linearization' instead of 'linear attention').
+    """
+    categories = "cat:cs.CL OR cat:cs.LG OR cat:cs.AI OR cat:stat.ML"
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    
+    all_entries = []
+    start = 0
+    while True:
+        print(f"   Fetching batch start={start}, max={batch_size}")
+        xml = arxiv_api(categories, start=start, max_results=batch_size)
+        entries = parse_arxiv_feed(xml)
+        if not entries:
+            break
+        
+        for e in entries:
+            try:
+                pub = datetime.fromisoformat(e["published"].replace('Z', '+00:00'))
+                if pub >= cutoff:
+                    all_entries.append(e)
+            except:
+                pass
+        
+        # Stop if the last paper is older than cutoff
+        if entries:
+            try:
+                last_pub = datetime.fromisoformat(entries[-1]["published"].replace('Z', '+00:00'))
+                if last_pub < cutoff:
+                    break
+            except:
+                pass
+        
+        start += batch_size
+        time.sleep(3)
+        
+        # Safety limit: 3000 results ~= 15-20 days of all 4 categories
+        if start >= 3000:
+            print("   Warning: hit safety limit at 3000 results")
+            break
+    
+    return all_entries
+
 def score_paper(entry):
     """Score paper relevance per Design Brief rubric."""
     title = entry["title"].lower()
     summary = entry["summary"].lower()
-    text = title + " " + summary
+    text = normalize_text(title + " " + summary)
     
     # Scope match
     scope_keywords = [
@@ -73,7 +190,8 @@ def score_paper(entry):
         "hybrid ssm", "attention-ssm", "linear rnn", "xlstm", "rwkv", "retnet", "deltanet",
         "gated linear attention", "glatt", "kv cache", "cache compression", "long-context inference",
         "efficient long context", "recurrent inference", "streaming inference", "selective scan",
-        "parallel scan", "chunkwise", "fused kernel", "triton kernel", "flash linear attention"
+        "parallel scan", "chunkwise", "fused kernel", "triton kernel", "flash linear attention",
+        "frozen backbone",  # NEW: catches post-hoc linearization without retraining
     ]
     scope_match = 0
     for kw in scope_keywords:
@@ -111,6 +229,8 @@ def score_paper(entry):
         relation = min(3, relation + 2)
     if any(x in text for x in ["mamba", "linear attention", "recurrent"]):
         relation = min(3, relation + 1)
+    if "frozen backbone" in text:
+        relation = min(3, relation + 1)  # NEW: post-hoc methods are highly relevant
     
     total = scope_match + tech_signal + relation + source_strength + actionability
     
@@ -134,8 +254,30 @@ def classify_action(scores):
         return "watch"
     return "ignore"
 
+def get_matched_scope(entry):
+    """Return list of matched scope keywords for reporting."""
+    text = normalize_text(entry["title"].lower() + " " + entry["summary"].lower())
+    scope_keywords = [
+        "linear attention", "state space model", "structured state space", "selective state space",
+        "mamba", "mamba-2", "recurrent language model", "recurrent llm", "hybrid attention",
+        "hybrid ssm", "attention-ssm", "linear rnn", "xlstm", "rwkv", "retnet", "deltanet",
+        "gated linear attention", "glatt", "kv cache", "cache compression", "long-context inference",
+        "efficient long context", "recurrent inference", "streaming inference", "selective scan",
+        "parallel scan", "chunkwise", "fused kernel", "triton kernel", "flash linear attention",
+        "frozen backbone",
+    ]
+    matched = []
+    for kw in scope_keywords:
+        if kw in text and kw not in matched:
+            matched.append(kw)
+    return matched[:3] if matched else [""]
+
 def main():
     print(f"=== Research Radar Scan: {TODAY} ===\n")
+    
+    # Load persistent seen_ids
+    seen_ids = load_seen_ids()
+    print(f"   Loaded {len(seen_ids)} seen IDs from last 7 days")
     
     # 0. Key author scan (aviv bick et al.)
     print("0. Scanning key authors on arXiv...")
@@ -157,50 +299,38 @@ def main():
         xml = arxiv_api(au_code, max_results=10)
         entries = parse_arxiv_feed(xml)
         for e in entries:
-            e["scores"] = score_paper(e)
-            e["action"] = classify_action(e["scores"])
-            e["_author_search"] = au_name
-            author_entries.append(e)
-        time.sleep(3)
-    print(f"   Found {len(author_entries)} papers from key authors\n")
-    
-    # 1. arXiv Scan
-    print("1. Scanning arXiv...")
-    arxiv_query = 'cat:cs.CL OR cat:cs.LG OR cat:cs.AI OR cat:stat.ML'
-    # Search with key terms
-    all_entries = []
-    
-    # Multiple search queries for coverage
-    queries = [
-        'all:"linear attention"',
-        'all:"state space model" OR all:"selective state space"',
-        'all:"mamba" AND (all:"language" OR all:"sequence" OR all:"model")',
-        'all:"recurrent language model" OR all:"recurrent LLM"',
-        'all:"hybrid attention" OR all:"attention-SSM"',
-        'all:"KV cache" AND (all:"efficient" OR all:"compression" OR all:"recurrent")',
-        'all:"flash linear attention" OR all:"gated linear attention"',
-        'all:"chunkwise" OR all:"selective scan"',
-    ]
-    
-    seen_ids = set()
-    for q in queries:
-        print(f"   Query: {q}")
-        xml = arxiv_api(q, max_results=30)
-        entries = parse_arxiv_feed(xml)
-        for e in entries:
             if e["id"] not in seen_ids:
                 seen_ids.add(e["id"])
                 e["scores"] = score_paper(e)
                 e["action"] = classify_action(e["scores"])
-                all_entries.append(e)
-        time.sleep(3)  # Be polite to arXiv
+                e["_author_search"] = au_name
+                author_entries.append(e)
+        time.sleep(3)
+    print(f"   Found {len(author_entries)} new papers from key authors\n")
     
-    print(f"   Found {len(all_entries)} unique papers")
+    # 1. arXiv Scan - wide recall
+    print("1. Scanning arXiv (wide recall)...")
+    all_entries = fetch_arxiv_wide(days=7, batch_size=200)
+    print(f"   Fetched {len(all_entries)} papers from last 7 days")
     
-    # Filter to recent 48h
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
+    # Score and classify, respecting dedup
+    new_entries = []
+    for e in all_entries:
+        if e["id"] not in seen_ids:
+            seen_ids.add(e["id"])
+            e["scores"] = score_paper(e)
+            e["action"] = classify_action(e["scores"])
+            new_entries.append(e)
+    
+    print(f"   New unique papers: {len(new_entries)}")
+    
+    # Save updated seen_ids
+    save_seen_ids(seen_ids)
+    
+    # Filter to recent 7 days
+    cutoff = datetime.strptime(TODAY, "%Y-%m-%d").replace(tzinfo=timezone(timedelta(hours=8))).astimezone(timezone.utc) - timedelta(days=7)
     recent = []
-    for e in all_entries + author_entries:
+    for e in new_entries + author_entries:
         try:
             pub = datetime.fromisoformat(e["published"].replace('Z', '+00:00'))
             if pub >= cutoff:
@@ -209,11 +339,11 @@ def main():
             pass
     
     # Deduplicate by arxiv ID
-    seen_ids = set()
+    seen_ids_report = set()
     deduped = []
     for e in recent:
-        if e["id"] not in seen_ids:
-            seen_ids.add(e["id"])
+        if e["id"] not in seen_ids_report:
+            seen_ids_report.add(e["id"])
             deduped.append(e)
     recent = deduped
     
@@ -223,7 +353,7 @@ def main():
     must_check = [e for e in recent if e["action"] == "deep_read"]
     watch = [e for e in recent if e["action"] == "read"]
     
-    print(f"   Recent 48h: {len(recent)} papers")
+    print(f"   Recent 7d: {len(recent)} papers")
     print(f"   Must-check: {len(must_check)}")
     print(f"   Watch: {len(watch)}\n")
     
@@ -327,7 +457,7 @@ def main():
             "concepts": [],
             "artifact": {"paper_url": e["url"], "code_url": None, "model_url": None, "blog_url": None, "slides_url": None},
             "abstract_or_snippet": e["summary"][:500],
-            "matched_scope": ["linear attention" if "linear attention" in e["title"].lower() else ""],
+            "matched_scope": get_matched_scope(e),
             "scores": e["scores"],
             "relevance": "high" if e["action"] == "deep_read" else "medium",
             "confidence": "medium",
@@ -365,6 +495,7 @@ def main():
         })
     
     # Write JSONL
+    os.makedirs(f"{REPO_DIR}/data/raw_events", exist_ok=True)
     jsonl_path = f"{REPO_DIR}/data/raw_events/{TODAY}.jsonl"
     with open(jsonl_path, "w") as f:
         for ev in raw_events:
@@ -372,6 +503,7 @@ def main():
     print(f"   Written: {jsonl_path}")
     
     # Write daily report
+    os.makedirs(f"{REPO_DIR}/reports/daily", exist_ok=True)
     report_path = f"{REPO_DIR}/reports/daily/{TODAY}.md"
     with open(report_path, "w") as f:
         f.write(f"# Linear Attention / SSM / Hybrid Research Radar — {TODAY}\n\n")
@@ -388,7 +520,7 @@ def main():
                 f.write(f"- **Scores:** scope={e['scores']['scope_match']}, tech={e['scores']['technical_signal']}, relation={e['scores']['relation_to_our_work']}, total={e['scores']['total']}\n")
                 f.write(f"- **Recommended action:** {e['action']}\n\n")
         else:
-            f.write("No must-check papers found in the last 48 hours.\n\n")
+            f.write("No must-check papers found in the last 7 days.\n\n")
         
         f.write("## 2. Artifact releases\n\n")
         gh_releases = [e for e in gh_events if e["type"] == "release"]
@@ -396,7 +528,7 @@ def main():
             for e in gh_releases:
                 f.write(f"- **{e['repo']}** — [{e['title']}]({e['url']}) (`{e['tag']}`)\n")
         else:
-            f.write("No new releases from core repos in the last 48 hours.\n")
+            f.write("No new releases from core repos in the last 7 days.\n")
         
         f.write("\n## 3. GitHub activity\n\n")
         gh_prs = [e for e in gh_events if e["type"] == "pr_merged"]
@@ -412,7 +544,7 @@ def main():
                 f.write(f"- [{e['repo']}] [{e['title']}]({e['url']}) [{e['state']}]\n")
             f.write("\n")
         if not gh_prs and not gh_issues:
-            f.write("No significant PR or issue activity in the last 48 hours.\n\n")
+            f.write("No significant PR or issue activity in the last 7 days.\n\n")
         
         f.write("## 4. Watch\n\n")
         if watch:
@@ -425,9 +557,10 @@ def main():
         f.write("_No new sources identified today._\n\n")
         
         f.write("## 6. Uncertainty and possible misses\n\n")
-        f.write("- Hugging Face papers/models not scanned yet\n")
-        f.write("- Manual sources (Discord, blogs) require manual input\n")
-        f.write("- arXiv search coverage depends on keyword matching\n")
+        f.write("- arXiv wide recall covers cs.CL / cs.LG / cs.AI / stat.ML via category query\n")
+        f.write("- Term normalization active for: linearization, delta-style, cache routing, frozen backbone\n")
+        f.write("- 7-day rolling dedup via persistent seen_ids store\n")
+        f.write("- Run `miss_audit.py` for cross-validation against alternative queries\n")
     
     print(f"   Written: {report_path}")
     print(f"\n=== Scan complete: {len(raw_events)} total events ===")
