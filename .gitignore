@@ -1,7 +1,47 @@
 # Research Radar - Sensitive files
 .env
+*.env
 *.log
 __pycache__/
 *.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 /tmp/radar_askpass.sh
 /tmp/.token_check
+secrets/
+*.key
+*.pem
+*.token
+*.secret
+scripts/push.sh
+
+# Local-only Codex workspace
+local_tools/
+local_reviews/
+local_memory/
+
+# Local design/source briefs
+Kimi Claw Design Brief.*
+Local Codex Design Brief.*
+
+# Logs and temporary files
+*.tmp
+*.temp
+tmp/
+temp/
+
+# Local databases and generated indexes
+data/radar.sqlite
+data/*.sqlite
+data/*.sqlite3
+*.sqlite-journal
+data/index/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
