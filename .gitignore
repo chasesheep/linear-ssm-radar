@@ -19,9 +19,11 @@ secrets/
 scripts/push.sh
 
 # Local-only Codex workspace
-local_tools/
+local_tools/*
+!local_tools/fetch_deep_read_papers.py
 local_reviews/
 local_memory/
+local_papers/
 
 # Local design/source briefs
 Kimi Claw Design Brief.*
