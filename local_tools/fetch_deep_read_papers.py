@@ -2,6 +2,7 @@
 """Ingest Codex deep_read papers: metadata into notes/papers/, PDFs into local_papers/.
 
 Uses local review decisions from generate_radar_review (not Kimi recommended_action).
+PDF filenames use a title slug (short title when available), not the arXiv id.
 """
 
 from __future__ import annotations
@@ -40,11 +41,39 @@ def parse_arxiv_id(event: dict) -> str:
     return ""
 
 
+def title_slug(title: str, *, max_len: int = 72) -> str:
+    """Build a filesystem-safe short name from a paper title."""
+    text = review.norm(title).strip()
+    if not text:
+        return "paper"
+    if ":" in text:
+        left = text.split(":", 1)[0].strip()
+        if 2 <= len(left) <= 48:
+            text = left
+    slug = text.lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", slug)
+    slug = re.sub(r"-+", "-", slug).strip("-")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+        if "-" in slug:
+            slug = slug.rsplit("-", 1)[0]
+    return slug or "paper"
+
+
+def pdf_filename(title: str, arxiv_id: str, reserved: set[str]) -> str:
+    slug = title_slug(title)
+    name = f"{slug}.pdf"
+    if name in reserved:
+        name = f"{slug}--{arxiv_id}.pdf"
+    reserved.add(name)
+    return name
+
+
 def yaml_escape(value: object) -> str:
     text = "" if value is None else str(value)
     if text == "":
         return '""'
-    if any(ch in text for ch in (":", "#", "{", "}", "[", "]", ",", "&", "*", "?", "|", ">", "<", "!", "%", "@", "`", "\n", '"')):
+    if any(ch in text for ch in (":", "#", "{", "}", "[", "]", ",", "&", "*", "?", "|", ">", "<", "!", "%", "@", "`", "\n", '"', " ")):
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return text
 
@@ -70,6 +99,7 @@ def build_frontmatter(
     item: review.Review,
     radar_date: str,
     source_event_file: str,
+    pdf_rel: str,
     pdf_status: str,
 ) -> str:
     authors = event.get("authors") or []
@@ -86,7 +116,7 @@ def build_frontmatter(
         f"radar_date: {yaml_escape(radar_date)}",
         f"event_id: {yaml_escape(event.get('event_id') or '')}",
         "decision: deep_read",
-        f"pdf_local: local_papers/{arxiv_id}.pdf",
+        f"pdf_local: {yaml_escape(pdf_rel)}",
         f"pdf_status: {yaml_escape(pdf_status)}",
         f"source_event_file: {yaml_escape(source_event_file)}",
         f"recommended_action: {yaml_escape(item.recommended_action)}",
@@ -132,11 +162,54 @@ def split_existing_note(text: str) -> tuple[str, str]:
         after = text.split(AUTO_END, 1)[1]
         return after.lstrip("\n"), ""
     if text.strip().startswith("---"):
-        # Existing note without markers: treat whole body after frontmatter as manual.
         parts = text.split("---", 2)
         if len(parts) >= 3:
             return parts[2].lstrip("\n"), ""
     return "", text
+
+
+def read_existing_pdf_rel(note_path: Path) -> str:
+    if not note_path.exists():
+        return ""
+    text = note_path.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        if line.startswith("pdf_local:"):
+            return line.split(":", 1)[1].strip().strip('"')
+    return ""
+
+
+def resolve_pdf_path(
+    pdf_dir: Path,
+    *,
+    arxiv_id: str,
+    title: str,
+    note_path: Path,
+    reserved: set[str],
+) -> Path:
+    """Prefer existing note path / legacy arxiv id file; otherwise title slug."""
+    existing_rel = read_existing_pdf_rel(note_path)
+    if existing_rel:
+        candidate = Path(existing_rel)
+        if not candidate.is_absolute():
+            # relative to repo root: local_papers/...
+            # pdf_dir is repo/local_papers
+            name = candidate.name
+            path = pdf_dir / name
+            if path.exists():
+                reserved.add(name)
+                return path
+            reserved.add(name)
+            return path
+
+    legacy = pdf_dir / f"{arxiv_id}.pdf"
+    name = pdf_filename(title, arxiv_id, reserved)
+    dest = pdf_dir / name
+    if legacy.exists() and legacy.resolve() != dest.resolve():
+        if dest.exists():
+            return dest
+        legacy.rename(dest)
+        print(f"renamed {legacy.name} -> {dest.name}")
+    return dest
 
 
 def write_note(
@@ -147,6 +220,7 @@ def write_note(
     item: review.Review,
     radar_date: str,
     source_event_file: str,
+    pdf_rel: str,
     pdf_status: str,
     dry_run: bool,
 ) -> None:
@@ -156,6 +230,7 @@ def write_note(
         item=item,
         radar_date=radar_date,
         source_event_file=source_event_file,
+        pdf_rel=pdf_rel,
         pdf_status=pdf_status,
     )
     auto_body = build_auto_body(event, item)
@@ -164,7 +239,6 @@ def write_note(
         existing = path.read_text(encoding="utf-8")
         manual_tail, unstructured = split_existing_note(existing)
         if unstructured and AUTO_START not in unstructured:
-            # Preserve unknown prior content after the regenerated auto block.
             manual_tail = "\n\n## Prior note content\n\n" + unstructured.strip() + "\n"
     content = frontmatter + auto_body
     if manual_tail:
@@ -220,7 +294,6 @@ def collect_deep_reads(
     seen_by_key: dict[str, str] = {}
     hits: list[tuple[str, Path, dict, review.Review]] = []
     for date, path in by_date.items():
-        # Always walk all dates so cross-day de-dupe state stays consistent.
         events, reviews = daily.review_file(path, seen_by_key=seen_by_key, current_date=date)
         if only_date and date != only_date:
             continue
@@ -233,7 +306,6 @@ def collect_deep_reads(
             if not is_paper_event(event):
                 continue
             if event.get("_seen_before_date"):
-                # Carry-over: already surfaced on an earlier day.
                 continue
             hits.append((date, path, event, item))
     return hits
@@ -251,6 +323,7 @@ def main() -> int:
     repo_root = Path(args.repo_root).resolve()
     notes_dir = repo_root / "notes" / "papers"
     pdf_dir = repo_root / "local_papers"
+    reserved: set[str] = {p.name for p in pdf_dir.glob("*.pdf")} if pdf_dir.exists() else set()
 
     hits = collect_deep_reads(repo_root, only_date=args.date, since=args.since)
     if not hits:
@@ -263,13 +336,21 @@ def main() -> int:
             title = (event.get("title") or "")[:80]
             print(f"skip (no arxiv id): {radar_date} {title}", file=sys.stderr)
             continue
+        title = review.norm(event.get("title")) or arxiv_id
         rel_source = source_path.resolve().relative_to(repo_root).as_posix()
-        pdf_path = pdf_dir / f"{arxiv_id}.pdf"
+        note_path = notes_dir / f"{arxiv_id}.md"
+        pdf_path = resolve_pdf_path(
+            pdf_dir,
+            arxiv_id=arxiv_id,
+            title=title,
+            note_path=note_path,
+            reserved=reserved,
+        )
+        pdf_rel = f"local_papers/{pdf_path.name}"
         if args.skip_download:
             pdf_status = "present" if pdf_path.exists() and pdf_path.stat().st_size > 0 else "missing"
         else:
             pdf_status = download_pdf(arxiv_id, pdf_path, dry_run=args.dry_run)
-        note_path = notes_dir / f"{arxiv_id}.md"
         write_note(
             note_path,
             arxiv_id=arxiv_id,
@@ -277,10 +358,11 @@ def main() -> int:
             item=item,
             radar_date=radar_date,
             source_event_file=rel_source,
+            pdf_rel=pdf_rel,
             pdf_status=pdf_status,
             dry_run=args.dry_run,
         )
-        print(f"ok {arxiv_id} date={radar_date} pdf={pdf_status}")
+        print(f"ok {arxiv_id} pdf={pdf_path.name} status={pdf_status}")
 
     print(f"done: {len(hits)} deep_read paper(s)")
     return 0
