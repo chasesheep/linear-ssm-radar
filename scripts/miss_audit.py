@@ -32,6 +32,12 @@ AUDIT_QUERIES = [
     'all:"attention replacement" OR all:"attention substitute" OR all:"softmax-free"',
     'all:"state update" OR all:"state transition" OR all:"recurrent update"',
     'all:"gated linear attention" OR all:"flash linear attention" OR all:"chunkwise"',
+    # Residual-stream / Hyper-Connections family (HC, mHC, xHC). Wide recall may
+    # fetch these, but keyword scoring previously dropped them as ignore while
+    # still marking them seen — compare against reported raw_events, not only seen_ids.
+    'all:"hyper-connection" OR all:"hyper-connections" OR all:"hyper connections"',
+    'all:"manifold-constrained" OR all:"manifold constrained" OR all:"expanded hyper"',
+    'all:"residual stream" OR all:"residual-stream" OR all:"residual stream expansion"',
 ]
 
 def load_seen_ids():
@@ -47,11 +53,60 @@ def load_seen_ids():
         print(f"Warning: could not load seen_ids: {e}")
         return set()
 
+
+def load_reported_arxiv_ids(days=14):
+    """IDs actually written to daily raw_events (not merely fetched+ignored)."""
+    reported = set()
+    raw_dir = os.path.join(REPO_DIR, "data", "raw_events")
+    if not os.path.isdir(raw_dir):
+        return reported
+    cutoff = datetime.strptime(TODAY, "%Y-%m-%d") - timedelta(days=days)
+    arxiv_id_re = re.compile(r"(\d{4}\.\d{4,5})")
+    for name in os.listdir(raw_dir):
+        if not name.endswith(".jsonl"):
+            continue
+        date_str = name[:-6]
+        try:
+            file_date = datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            continue
+        if file_date < cutoff:
+            continue
+        path = os.path.join(raw_dir, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    for field in (obj.get("url"), obj.get("event_id"), (obj.get("artifact") or {}).get("paper_url")):
+                        if not field:
+                            continue
+                        m = arxiv_id_re.search(str(field))
+                        if m:
+                            reported.add(m.group(1))
+                            # Also keep versioned forms that may appear in feeds.
+                            reported.add(m.group(0))
+        except OSError as e:
+            print(f"Warning: could not read {path}: {e}")
+    return reported
+
+
+def normalize_arxiv_id(arxiv_id: str) -> str:
+    return arxiv_id.split("v")[0].strip()
+
+
 def main():
     print(f"=== Miss Audit: {TODAY} ===\n")
     
     seen_ids = load_seen_ids()
+    reported_ids = {normalize_arxiv_id(x) for x in load_reported_arxiv_ids()}
     print(f"Loaded {len(seen_ids)} IDs from daily_scan dedup store")
+    print(f"Loaded {len(reported_ids)} arXiv IDs from reported raw_events")
     
     # Run targeted queries
     print("\nRunning targeted audit queries...")
@@ -85,20 +140,28 @@ def main():
     
     print(f"Relevant candidates (7d, non-ignore): {len(candidates)}")
     
-    # Identify misses: high-relevance papers NOT in daily_scan's seen_ids
+    # Identify misses: relevant papers never written to raw_events.
+    # Important: daily_scan may fetch a paper, mark it seen, then drop it as
+    # ignore — those must still count as audit misses.
     misses = []
+    scored_away = []
     for e in candidates:
-        if e["id"] not in seen_ids:
-            misses.append(e)
+        eid = normalize_arxiv_id(e["id"])
+        if eid in reported_ids:
+            continue
+        misses.append(e)
+        if eid in {normalize_arxiv_id(x) for x in seen_ids} or eid in seen_ids or e["id"] in seen_ids:
+            scored_away.append(e)
     
     # Also flag "watch" tier papers that were missed — they might have been filtered
     # out by daily_scan's scoring but caught by our explicit variant queries
     watch_misses = [e for e in misses if e["action"] == "watch"]
     read_misses = [e for e in misses if e["action"] in ("read", "deep_read")]
     
-    print(f"Misses (not in daily_scan dedup): {len(misses)}")
+    print(f"Misses (not in reported raw_events): {len(misses)}")
     print(f"  - read/deep_read: {len(read_misses)}")
     print(f"  - watch: {len(watch_misses)}")
+    print(f"  - of which fetched-but-scored-away: {len(scored_away)}")
     
     # Write report
     os.makedirs(REPORT_DIR, exist_ok=True)
@@ -108,9 +171,10 @@ def main():
         f.write(f"# Miss Audit Report — {TODAY}\n\n")
         f.write(f"*Audit time: {datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M')} CST*\n\n")
         f.write(f"- Daily scan dedup store: {len(seen_ids)} IDs\n")
+        f.write(f"- Reported raw_events arXiv IDs: {len(reported_ids)}\n")
         f.write(f"- Audit queries: {len(AUDIT_QUERIES)} targeted queries\n")
         f.write(f"- Audit candidates: {len(candidates)} relevant papers (7d)\n")
-        f.write(f"- **Misses: {len(misses)}**\n\n")
+        f.write(f"- **Misses: {len(misses)}** (fetched-but-scored-away: {len(scored_away)})\n\n")
         
         if read_misses:
             f.write("## ⚠️ HIGH-PRIORITY MISSES (read / deep_read tier)\n\n")

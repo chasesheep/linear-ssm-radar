@@ -39,6 +39,20 @@ TERM_ALIASES = {
     "frozen-backbone": "frozen backbone",
     "without training": "frozen backbone",
     "plug-in": "frozen backbone",
+    # Residual-stream / Hyper-Connections family (HC, mHC, xHC)
+    "hyper-connections": "hyper connections",
+    "hyper-connection": "hyper connections",
+    "hyper connections": "hyper connections",
+    "hyper connection": "hyper connections",
+    "expanded hyper-connections": "hyper connections",
+    "expanded hyper connections": "hyper connections",
+    "manifold-constrained hc": "hyper connections",
+    "manifold constrained hc": "hyper connections",
+    "manifold-constrained hyper": "hyper connections",
+    "residual-stream": "residual stream",
+    "residual stream expansion": "residual stream",
+    "expanded residual": "residual stream",
+    "parallel residual streams": "residual stream",
 }
 
 def normalize_text(text):
@@ -191,7 +205,9 @@ def score_paper(entry):
         "gated linear attention", "glatt", "kv cache", "cache compression", "long-context inference",
         "efficient long context", "recurrent inference", "streaming inference", "selective scan",
         "parallel scan", "chunkwise", "fused kernel", "triton kernel", "flash linear attention",
-        "frozen backbone",  # NEW: catches post-hoc linearization without retraining
+        "frozen backbone",  # catches post-hoc linearization without retraining
+        "hyper connections",  # HC / mHC / xHC residual-stream expansion family
+        "residual stream",  # residual-stream memory scaling adjacent to AnchorFlow/SEA
     ]
     scope_match = 0
     for kw in scope_keywords:
@@ -230,7 +246,10 @@ def score_paper(entry):
     if any(x in text for x in ["mamba", "linear attention", "recurrent"]):
         relation = min(3, relation + 1)
     if "frozen backbone" in text:
-        relation = min(3, relation + 1)  # NEW: post-hoc methods are highly relevant
+        relation = min(3, relation + 1)  # post-hoc methods are highly relevant
+    if any(x in text for x in ["hyper connections", "residual stream"]):
+        # Residual-stream expansion is adjacent to AnchorFlow residual/evidence routing.
+        relation = min(3, relation + 2)
     
     total = scope_match + tech_signal + relation + source_strength + actionability
     
@@ -265,6 +284,8 @@ def get_matched_scope(entry):
         "efficient long context", "recurrent inference", "streaming inference", "selective scan",
         "parallel scan", "chunkwise", "fused kernel", "triton kernel", "flash linear attention",
         "frozen backbone",
+        "hyper connections",
+        "residual stream",
     ]
     matched = []
     for kw in scope_keywords:
